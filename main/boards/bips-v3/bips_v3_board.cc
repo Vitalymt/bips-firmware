@@ -6,20 +6,30 @@
 #include "config.h"
 #include "led/single_led.h"
 #include "assets/lang_config.h"
-#include "power_save_timer.h"
+#include "settings.h"
+#include "mcp_server.h"
 
 #include <esp_log.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <nvs_flash.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <cJSON.h>
 
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
 #endif
 
 #define TAG "BipsV3"
+
+// Activity-based power save — independent of Application::CanEnterSleepMode()
+// (which always returns false when wake word engine is running)
+#define DISPLAY_OFF_SECONDS  60
+#define DEEP_SLEEP_SECONDS   300
 
 class BipsV3 : public WifiBoard {
 private:
@@ -29,21 +39,46 @@ private:
     Display* display_ = nullptr;
     Button boot_button_;
     Button touch_button_;
-    PowerSaveTimer* power_save_timer_;
+    esp_timer_handle_t activity_timer_ = nullptr;
+    int idle_seconds_ = 0;
+    bool display_off_ = false;
 
-    void InitializePowerSaveTimer() {
-        power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
-        power_save_timer_->OnEnterSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(true);
-        });
-        power_save_timer_->OnExitSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(false);
-        });
-        power_save_timer_->OnShutdownRequest([this]() {
-            ESP_LOGI(TAG, "Shutting down");
+    static void activityTimerCallback(void* arg) {
+        auto* self = static_cast<BipsV3*>(arg);
+        self->idle_seconds_++;
+
+        if (self->idle_seconds_ == DISPLAY_OFF_SECONDS && !self->display_off_) {
+            ESP_LOGI(TAG, "Display off after %ds idle", DISPLAY_OFF_SECONDS);
+            self->display_off_ = true;
+            if (self->display_) {
+                self->display_->SetPowerSaveMode(true);
+            }
+        }
+
+        if (self->idle_seconds_ >= DEEP_SLEEP_SECONDS) {
+            ESP_LOGI(TAG, "Deep sleep after %ds idle", DEEP_SLEEP_SECONDS);
             esp_deep_sleep_start();
-        });
-        power_save_timer_->SetEnabled(true);
+        }
+    }
+
+    void ResetActivity() {
+        idle_seconds_ = 0;
+        if (display_off_) {
+            ESP_LOGI(TAG, "Wake display");
+            display_off_ = false;
+            if (display_) {
+                display_->SetPowerSaveMode(false);
+            }
+        }
+    }
+
+    void InitializeActivityTimer() {
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = &BipsV3::activityTimerCallback;
+        timer_args.arg = this;
+        timer_args.name = "activity_timer";
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &activity_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(activity_timer_, 1000000)); // 1 second
     }
 
     void InitializeDisplayI2c() {
@@ -111,7 +146,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
-            power_save_timer_->WakeUp();
+            ResetActivity();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
@@ -129,7 +164,7 @@ private:
         });
 
         touch_button_.OnClick([this]() {
-            power_save_timer_->WakeUp();
+            ResetActivity();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 return;
@@ -139,14 +174,122 @@ private:
         });
     }
 
+    void InitializeTavilyTool() {
+        auto& mcp_server = McpServer::GetInstance();
+
+        // web_search tool — calls Tavily API
+        PropertyList props;
+        props.AddProperty(Property("query", kPropertyTypeString));
+        mcp_server.AddTool("self.web_search",
+            "Search the web using Tavily API. Returns search results with titles, URLs, and snippets.",
+            props, [this](const PropertyList& properties) -> ReturnValue {
+                auto query = properties["query"].value<std::string>();
+                if (query.empty()) {
+                    return std::string("Error: empty query");
+                }
+
+                // Read API key from NVS
+                Settings settings("wifi", false);
+                std::string api_key = settings.GetString("tavily_api_key", "");
+                if (api_key.empty()) {
+                    return std::string("Error: Tavily API key not configured. Set it in WiFi config (Advanced tab).");
+                }
+
+                // Build JSON request body
+                cJSON* req_json = cJSON_CreateObject();
+                cJSON_AddStringToObject(req_json, "api_key", api_key.c_str());
+                cJSON_AddStringToObject(req_json, "query", query.c_str());
+                cJSON_AddNumberToObject(req_json, "max_results", 3);
+                cJSON_AddBoolToObject(req_json, "include_answer", true);
+                char* post_data = cJSON_PrintUnformatted(req_json);
+                cJSON_Delete(req_json);
+
+                std::string result_str;
+                esp_http_client_config_t config = {};
+                config.url = "https://api.tavily.com/search";
+                config.method = HTTP_METHOD_POST;
+                config.crt_bundle_attach = esp_crt_bundle_attach;
+                config.timeout_ms = 10000;
+
+                esp_http_client_handle_t client = esp_http_client_init(&config);
+                esp_http_client_set_header(client, "Content-Type", "application/json");
+                esp_http_client_set_post_field(client, post_data, strlen(post_data));
+
+                esp_err_t err = esp_http_client_perform(client);
+                if (err == ESP_OK) {
+                    int status = esp_http_client_get_status_code(client);
+                    int content_length = esp_http_client_get_content_length(client);
+                    if (status == 200 && content_length > 0) {
+                        std::string response(content_length, 0);
+                        int read = esp_http_client_read(client, &response[0], content_length);
+                        if (read > 0) {
+                            response.resize(read);
+                            // Parse Tavily response and extract key info
+                            cJSON* resp = cJSON_Parse(response.c_str());
+                            if (resp) {
+                                cJSON* answer = cJSON_GetObjectItem(resp, "answer");
+                                cJSON* results = cJSON_GetObjectItem(resp, "results");
+
+                                cJSON* output = cJSON_CreateObject();
+                                if (answer && cJSON_IsString(answer)) {
+                                    cJSON_AddStringToObject(output, "answer", answer->valuestring);
+                                }
+                                if (results && cJSON_IsArray(results)) {
+                                    cJSON* short_results = cJSON_CreateArray();
+                                    int count = cJSON_GetArraySize(results);
+                                    for (int i = 0; i < count && i < 3; i++) {
+                                        cJSON* item = cJSON_GetArrayItem(results, i);
+                                        cJSON* short_item = cJSON_CreateObject();
+                                        cJSON* title = cJSON_GetObjectItem(item, "title");
+                                        cJSON* url = cJSON_GetObjectItem(item, "url");
+                                        cJSON* content = cJSON_GetObjectItem(item, "content");
+                                        if (title) cJSON_AddStringToObject(short_item, "title", title->valuestring);
+                                        if (url) cJSON_AddStringToObject(short_item, "url", url->valuestring);
+                                        if (content) {
+                                            // Truncate content to 200 chars to save memory
+                                            std::string snippet = std::string(content->valuestring).substr(0, 200);
+                                            cJSON_AddStringToObject(short_item, "snippet", snippet.c_str());
+                                        }
+                                        cJSON_AddItemToArray(short_results, short_item);
+                                    }
+                                    cJSON_AddItemToObject(output, "results", short_results);
+                                }
+                                char* out_str = cJSON_PrintUnformatted(output);
+                                result_str = std::string(out_str);
+                                cJSON_free(out_str);
+                                cJSON_Delete(output);
+                                cJSON_Delete(resp);
+                            } else {
+                                result_str = response.substr(0, 500);
+                            }
+                        } else {
+                            result_str = "Error: Failed to read response";
+                        }
+                    } else {
+                        ESP_LOGE(TAG, "Tavily HTTP status: %d", status);
+                        result_str = "Error: HTTP " + std::to_string(status);
+                    }
+                } else {
+                    ESP_LOGE(TAG, "Tavily HTTP request failed: %s", esp_err_to_name(err));
+                    result_str = std::string("Error: HTTP request failed: ") + esp_err_to_name(err);
+                }
+
+                esp_http_client_cleanup(client);
+                cJSON_free(post_data);
+
+                return result_str;
+            });
+    }
+
 public:
     BipsV3() :
         boot_button_(BOOT_BUTTON_GPIO),
         touch_button_(TOUCH_BUTTON_GPIO, true) {
-        InitializePowerSaveTimer();
         InitializeDisplayI2c();
         InitializeDisplay();
         InitializeButtons();
+        InitializeActivityTimer();
+        InitializeTavilyTool();
     }
 
     virtual Led* GetLed() override {
@@ -167,7 +310,7 @@ public:
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
-            power_save_timer_->WakeUp();
+            ResetActivity();
         }
         WifiBoard::SetPowerSaveLevel(level);
     }
