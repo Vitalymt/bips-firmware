@@ -21,14 +21,6 @@
 
 #define TAG "BipsV3"
 
-// SH1106 raw commands for display orientation
-#define SH1106_CMD_SEGMENT_REMAP_NORMAL   0xA0
-#define SH1106_CMD_SEGMENT_REMAP_REVERSE  0xA1
-#define SH1106_CMD_COM_SCAN_NORMAL        0xC0
-#define SH1106_CMD_COM_SCAN_REVERSE       0xC8
-#define SH1106_CMD_DISPLAY_NORMAL         0xA6
-#define SH1106_CMD_DISPLAY_INVERSE        0xA7
-
 class BipsV3 : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_;
@@ -114,20 +106,22 @@ private:
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, false, false);
+        display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
-        // SH1106 driver init already sends SEGMENT_REMAP_INVERSE (0xA1) and COM_SCAN_REVERSE (0xC8)
-        // The driver's mirror() function is buggy for SH1106 - uses 0xA6/0xA7 (color inversion) for mirror_x
-        // instead of 0xA0/0xA1 (segment remap).
-        // 
-        // Default state after init: SEG_REMAP=REVERSE, COM_SCAN=REVERSE
-        // For our display orientation (MIRROR_Y=true), we need COM_SCAN=NORMAL (0xC0)
-        // This flips the display vertically without affecting colors.
-        //
-        // Send raw command: COM_SCAN_MODE_NORMAL (0xC0) to flip vertically
-        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io_, SH1106_CMD_SEGMENT_REMAP_NORMAL, NULL, 0));
-        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io_, SH1106_CMD_COM_SCAN_NORMAL, NULL, 0));
-        ESP_LOGI(TAG, "Display orientation: COM_SCAN_NORMAL applied (vertical flip)");
+        // Fix display orientation: override SH1106 driver's default remap
+        // SH1106 init sends SEG_REMAP_INVERSE (0xA1) + COM_SCAN_REVERSE (0xC8)
+        // We need SEG_REMAP_NORMAL (0xA0) + COM_SCAN_NORMAL (0xC0) for this board
+        // Use non-fatal error handling to avoid crashing if I2C is busy
+        esp_err_t err;
+        err = esp_lcd_panel_io_tx_param(panel_io_, 0xA0, NULL, 0);  // SEG_REMAP_NORMAL
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Segment remap failed: %s", esp_err_to_name(err));
+        }
+        err = esp_lcd_panel_io_tx_param(panel_io_, 0xC0, NULL, 0);  // COM_SCAN_NORMAL
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "COM scan failed: %s", esp_err_to_name(err));
+        }
+        ESP_LOGI(TAG, "Display orientation fixed (SEG_REMAP_NORMAL + COM_SCAN_NORMAL)");
     }
 
     void InitializeButtons() {
@@ -150,7 +144,7 @@ private:
             esp_restart();
         });
 
-        // Touch button (TTP223 on GPIO43): same as boot - click to toggle chat
+        // Touch button (TTP223 on GPIO43): active_high=true because TTP223 outputs HIGH when touched
         touch_button_.OnClick([this]() {
             power_save_timer_->WakeUp();
             auto& app = Application::GetInstance();
@@ -165,7 +159,7 @@ private:
 public:
     BipsV3() :
         boot_button_(BOOT_BUTTON_GPIO),
-        touch_button_(TOUCH_BUTTON_GPIO) {
+        touch_button_(TOUCH_BUTTON_GPIO, true) {  // active_high=true for TTP223
         InitializePowerSaveTimer();
         InitializeDisplayI2c();
         InitializeDisplay();
