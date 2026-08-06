@@ -107,25 +107,9 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-
-        // Fix display orientation: override SH1106 driver's default remap
-        // SH1106 init sends SEG_REMAP_INVERSE (0xA1) + COM_SCAN_REVERSE (0xC8)
-        // We need SEG_REMAP_NORMAL (0xA0) + COM_SCAN_NORMAL (0xC0) for this board
-        // Use non-fatal error handling to avoid crashing if I2C is busy
-        esp_err_t err;
-        err = esp_lcd_panel_io_tx_param(panel_io_, 0xA0, NULL, 0);  // SEG_REMAP_NORMAL
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Segment remap failed: %s", esp_err_to_name(err));
-        }
-        err = esp_lcd_panel_io_tx_param(panel_io_, 0xC0, NULL, 0);  // COM_SCAN_NORMAL
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "COM scan failed: %s", esp_err_to_name(err));
-        }
-        ESP_LOGI(TAG, "Display orientation fixed (SEG_REMAP_NORMAL + COM_SCAN_NORMAL)");
     }
 
     void InitializeButtons() {
-        // Boot button: click = toggle chat, double-click = WiFi reset
         boot_button_.OnClick([this]() {
             power_save_timer_->WakeUp();
             auto& app = Application::GetInstance();
@@ -144,7 +128,6 @@ private:
             esp_restart();
         });
 
-        // Touch button (TTP223 on GPIO43): active_high=true because TTP223 outputs HIGH when touched
         touch_button_.OnClick([this]() {
             power_save_timer_->WakeUp();
             auto& app = Application::GetInstance();
@@ -159,7 +142,7 @@ private:
 public:
     BipsV3() :
         boot_button_(BOOT_BUTTON_GPIO),
-        touch_button_(TOUCH_BUTTON_GPIO, true) {  // active_high=true for TTP223
+        touch_button_(TOUCH_BUTTON_GPIO, true) {
         InitializePowerSaveTimer();
         InitializeDisplayI2c();
         InitializeDisplay();
